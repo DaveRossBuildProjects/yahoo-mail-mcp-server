@@ -937,43 +937,48 @@ class YahooMailMCPServer {
 
                 const emails = [];
                 const foundUIDs = new Set();
+                const parsing = [];
 
                 fetch.on('message', (msg, seqno) => {
-                    let buffer = '';
+                    const chunks = [];
                     let attrs = null;
+                    let bodyDone = Promise.resolve();
 
-                    msg.on('body', (stream, info) => {
-                        stream.on('data', (chunk) => {
-                            buffer += chunk.toString('ascii');
+                    msg.on('body', (stream) => {
+                        bodyDone = new Promise((done) => {
+                            stream.on('data', (chunk) => chunks.push(chunk));
+                            stream.once('end', done);
                         });
                     });
 
                     msg.once('attributes', (attributes) => {
                         attrs = attributes;
-                        foundUIDs.add(attributes.uid);
+                        foundUIDs.add(Number(attributes.uid));
                     });
 
-                    msg.once('end', () => {
-                        simpleParser(buffer, (err, parsed) => {
-                            if (err) {
-                                console.error('Error parsing email:', err);
-                                return;
+                    parsing.push(new Promise((done) => {
+                        msg.once('end', async () => {
+                            try {
+                                await bodyDone;
+                                const parsed = await simpleParser(Buffer.concat(chunks));
+                                emails.push({
+                                    uid: attrs.uid,
+                                    sequenceNumber: seqno,
+                                    from: parsed.from?.text || 'Unknown',
+                                    to: parsed.to?.text || 'Unknown',
+                                    subject: parsed.subject || 'No Subject',
+                                    date: parsed.date || 'Unknown Date',
+                                    size: attrs.size || 0,
+                                    flags: attrs.flags || [],
+                                    hasAttachments: this.hasAttachments(attrs.struct),
+                                    content: parsed.text || parsed.html || 'No content available'
+                                });
+                            } catch (e) {
+                                console.error('Error parsing email:', e);
                             }
-
-                            emails.push({
-                                uid: attrs.uid,
-                                sequenceNumber: seqno,  // Still include for reference
-                                from: parsed.from?.text || 'Unknown',
-                                to: parsed.to?.text || 'Unknown',
-                                subject: parsed.subject || 'No Subject',
-                                date: parsed.date || 'Unknown Date',
-                                size: attrs.size || 0,
-                                flags: attrs.flags || [],
-                                hasAttachments: this.hasAttachments(attrs.struct),
-                                content: parsed.text || parsed.html || 'No content available'
-                            });
+                            done();
                         });
-                    });
+                    }));
                 });
 
                 fetch.once('error', (err) => {
@@ -981,11 +986,13 @@ class YahooMailMCPServer {
                     reject(err);
                 });
 
-                fetch.once('end', () => {
+                fetch.once('end', async () => {
+                    // Wait until every email has been read and parsed
+                    await Promise.all(parsing);
                     imap.end();
 
                     // Check for missing UIDs
-                    const missingUIDs = uids.filter(uid => !foundUIDs.has(uid));
+                    const missingUIDs = uids.filter(uid => !foundUIDs.has(Number(uid)));
                     if (missingUIDs.length > 0) {
                         reject(new Error(
                             `UIDs not found: ${missingUIDs.join(', ')}. ` +
